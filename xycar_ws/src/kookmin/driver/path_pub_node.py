@@ -1,29 +1,42 @@
+#=====================================================#
+#ros2 버전 라바콘 경로 생성#
 #!/usr/bin/env python3
-import rospy
 import math
 import numpy as np
-from scipy.interpolate import splprep, splev
+
+from rclpy.node import Node
+import rclpy
+from rclpy.qos import qos_profile_sensor_data
+
 from sensor_msgs.msg import LaserScan
 from visualization_msgs.msg import Marker
 from geometry_msgs.msg import Point, PoseStamped
 from nav_msgs.msg import Path
 
-class ConeBoundaryBuilder:
-    def __init__(self):
-        rospy.init_node("cone_boundary_builder")
+from scipy.interpolate import splprep, splev
 
-        self.sub = rospy.Subscriber("/scan", LaserScan, self.scan_callback)
-        self.left_pub = rospy.Publisher("/left_boundary", Marker, queue_size=1)
-        self.right_pub = rospy.Publisher("/right_boundary", Marker, queue_size=1)
-        self.center_pub = rospy.Publisher("/center_path", Marker, queue_size=1)
-        self.center_path_pub = rospy.Publisher("/center_path_nav", Path, queue_size=1)
+class ConeBoundaryBuilder(Node):
+    def __init__(self):
+        super().__init__('cone_boundary_builder')
+
+        self.sub = self.create_subscription(
+            LaserScan,
+            '/scan',
+            self.scan_callback,
+            qos_profile_sensor_data  # ← 이거 추가!
+        )
+        self.left_pub = self.create_publisher(Marker, "/left_boundary", 1)
+        self.right_pub = self.create_publisher(Marker, "/right_boundary", 1)
+        self.center_pub = self.create_publisher(Marker, "/center_path", 1)
+        self.center_path_pub = self.create_publisher(Path, "/center_path_nav", 1)
+        self.pair_marker_pub = self.create_publisher(Marker, "/initial_pair", 1)
+
 
         self.min_range = 0.2
         self.max_range = 40.0
         self.frame_id = "base_link"
 
-        # lidar to base_link offset (manually set, adjust as needed)
-        self.lidar_offset_x = 0  # 10cm behind base_link
+        self.lidar_offset_x = 0.0
         self.lidar_offset_y = 0.0
 
     def is_close(self, p1, p2, tol=1e-3):
@@ -77,25 +90,25 @@ class ConeBoundaryBuilder:
         return path
 
     def find_best_initial_pair(self, points, dist_threshold=1.0):
-            best_score = -float('inf')
-            best_pair = None
-            for i in range(len(points)):
-                for j in range(i + 1, len(points)):
-                    p1, p2 = points[i], points[j]
-                    center = ((p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2)
-                    dist_to_robot = math.hypot(center[0], center[1])
-                    if dist_to_robot > dist_threshold:
-                        continue
-                    y_diff = abs(p1[1] - p2[1])
-                    x_diff = abs(p1[0] - p2[0])
-                    if 2 <= y_diff <= 4.5 and x_diff < 2.0:
-                        score = y_diff - 0.5 * x_diff
-                        if score > best_score:
-                            best_score = score
-                            left = p1 if p1[1] > p2[1] else p2
-                            right = p2 if p1[1] > p2[1] else p1
-                            best_pair = (left, right)
-            return best_pair
+        best_score = -float('inf')
+        best_pair = None
+        for i in range(len(points)):
+            for j in range(i + 1, len(points)):
+                p1, p2 = points[i], points[j]
+                center = ((p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2)
+                dist_to_robot = math.hypot(center[0], center[1])
+                if dist_to_robot > dist_threshold:
+                    continue
+                y_diff = abs(p1[1] - p2[1])
+                x_diff = abs(p1[0] - p2[0])
+                if 2 <= y_diff <= 4.5 and x_diff < 2.0:
+                    score = y_diff - 0.5 * x_diff
+                    if score > best_score:
+                        best_score = score
+                        left = p1 if p1[1] > p2[1] else p2
+                        right = p2 if p1[1] > p2[1] else p1
+                        best_pair = (left, right)
+        return best_pair
 
     def compute_center_path(self, left_path, right_path):
         min_len = min(len(left_path), len(right_path))
@@ -107,11 +120,8 @@ class ConeBoundaryBuilder:
         return center_path
 
     def ensure_path_starts_at_origin(self, path):
-        """경로가 base_link(0,0)에서 시작하도록 합니다"""
         if len(path) < 1:
             return [(0.0, 0.0)]
-            
-        # 현재 로봇 위치(base_link)를 경로 시작점으로 추가
         return [(0.0, 0.0)] + path
 
     def smooth_path(self, path, num_points=None):
@@ -119,7 +129,6 @@ class ConeBoundaryBuilder:
             return path
         if num_points is None:
             num_points = len(path) * 3
-
         x = [p[0] for p in path]
         y = [p[1] for p in path]
         tck, _ = splprep([x, y], s=1.0, k=3)
@@ -129,8 +138,8 @@ class ConeBoundaryBuilder:
 
     def publish_marker(self, path, pub, color):
         marker = Marker()
-        marker.header.frame_id = "base_link"
-        marker.header.stamp = rospy.Time.now()
+        marker.header.frame_id = self.frame_id
+        marker.header.stamp = self.get_clock().now().to_msg()
         marker.ns = "cone_path"
         marker.id = 0
         marker.type = Marker.LINE_STRIP
@@ -140,18 +149,38 @@ class ConeBoundaryBuilder:
         marker.color.g = color[1]
         marker.color.b = color[2]
         marker.color.a = 1.0
-        marker.lifetime = rospy.Duration(0.2)
+        marker.lifetime.sec = 0  # Forever
         marker.points = [Point(x=pt[0], y=pt[1], z=0.0) for pt in path]
         pub.publish(marker)
 
+    def visualize_initial_pair(self, p1, p2):
+        marker = Marker()
+        marker.header.frame_id = self.frame_id
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns = "initial_pair"
+        marker.id = 0
+        marker.type = Marker.LINE_STRIP
+        marker.action = Marker.ADD
+        marker.scale.x = 0.1
+        marker.color.r = 1.0
+        marker.color.g = 0.0
+        marker.color.b = 1.0
+        marker.color.a = 1.0
+        marker.lifetime.sec = 1  # 1초 유지 (움직이는 경우 자주 갱신됨)
+
+        marker.points.append(Point(x=p1[0], y=p1[1], z=0.0))
+        marker.points.append(Point(x=p2[0], y=p2[1], z=0.0))
+
+        self.pair_marker_pub.publish(marker)
+
     def publish_path(self, path_points):
-        rospy.loginfo(f"Publishing path with {len(path_points)} waypoints")
+        self.get_logger().info(f"Publishing path with {len(path_points)} waypoints")
         path_msg = Path()
-        path_msg.header.frame_id = "base_link"
-        path_msg.header.stamp = rospy.Time.now()
+        path_msg.header.frame_id = self.frame_id
+        path_msg.header.stamp = self.get_clock().now().to_msg()
         for pt in path_points:
             pose = PoseStamped()
-            pose.header.frame_id = "base_link"
+            pose.header.frame_id = self.frame_id
             pose.pose.position.x = pt[0]
             pose.pose.position.y = pt[1]
             pose.pose.position.z = 0.0
@@ -177,28 +206,26 @@ class ConeBoundaryBuilder:
         if len(points) < 6:
             return
 
-        # 1차 시도: 기본 거리 기준(1.0)
         best_pair = self.find_best_initial_pair(points, dist_threshold=1.0)
         if not best_pair:
-            rospy.loginfo("🔍 No valid cone pair found within 1.0m. Retrying with 3.0m range...")
-            # 2차 시도: 완화된 거리 기준(3.0)
+            self.get_logger().info("🔍 No valid cone pair found within 1.0m. Retrying with 3.0m range...")
             best_pair = self.find_best_initial_pair(points, dist_threshold=3.0)
             if not best_pair:
-                rospy.loginfo("❌ No valid cone pair found even with 3.0m range.")
+                self.get_logger().info("❌ No valid cone pair found even with 3.0m range.")
                 best_pair = self.find_best_initial_pair(points, dist_threshold=5.0)
                 if not best_pair:
-                    rospy.loginfo("❌ No valid cone pair found even with 5.0m range.")
+                    self.get_logger().info("❌ No valid cone pair found even with 5.0m range.")
                     return
 
+        if best_pair:
+            self.visualize_initial_pair(best_pair[0], best_pair[1])
+            
         left_path = self.expand_boundary(points, best_pair[0])
         used_set = left_path
         remaining_points = [pt for pt in points if not any(self.is_close(pt, u) for u in used_set)]
         right_path = self.expand_boundary(remaining_points, best_pair[1])
         center_path = self.compute_center_path(left_path, right_path)
-        
-        # 경로가 base_link에서 시작하도록 수정
         center_path = self.ensure_path_starts_at_origin(center_path)
-        
         smooth_center_path = self.smooth_path(center_path)
 
         left_path_offset = self.apply_manual_offset(left_path)
@@ -210,14 +237,16 @@ class ConeBoundaryBuilder:
         self.publish_marker(center_path_offset, self.center_pub, (1.0, 1.0, 1.0))
         self.publish_path(center_path_offset)
 
-if __name__ == "__main__":
+def main(args=None):
+    rclpy.init(args=args)
+    node = ConeBoundaryBuilder()
     try:
-        ConeBoundaryBuilder()
-        rospy.spin()
-    except rospy.ROSInterruptException:
-        pass
-        
-        
-        
-        
-        
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        node.get_logger().info("Keyboard interrupt, shutting down node.")
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+if __name__ == "__main__":
+    main()

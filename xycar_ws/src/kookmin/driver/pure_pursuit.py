@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
-import rospy
 import math
-import tf
+
+import rclpy
+from rclpy.node import Node
+from rclpy.duration import Duration
+from rclpy.time import Time
+
 from sensor_msgs.msg import Imu
 from nav_msgs.msg import Path
 from geometry_msgs.msg import PoseStamped
 from xycar_msgs.msg import XycarMotor
 from std_msgs.msg import Bool
 
-class PathFollower:
+from tf_transformations import euler_from_quaternion
+
+
+class PathFollower(Node):
     def __init__(self):
-        rospy.init_node("path_follower")
+        super().__init__('path_follower')
 
         self.path = []
         self.yaw = 0.0
         self.prev_target_index = 0
-        self.last_path_time = rospy.Time.now()  # path 수신 시간 저장용
+        self.last_path_time = self.get_clock().now()
         self.turning_override = False
 
         # PID gains
@@ -26,31 +33,31 @@ class PathFollower:
         self.prev_error = 0.0
         self.is_cone_mode = False
 
-        # Subscribers and Publisher
-        rospy.Subscriber("/center_path_nav", Path, self.path_callback)
-        rospy.Subscriber("/imu", Imu, self.imu_callback)
-        self.control_pub = rospy.Publisher("/xycar_motor", XycarMotor, queue_size=1)
-        self.cone_mode_pub = rospy.Publisher("/is_cone_mode", Bool, queue_size=1)
-        self.last_path_time = rospy.Time.now()
+        # Subscribers & Publishers
+        self.create_subscription(Path, "/center_path_nav", self.path_callback, 10)
+        self.create_subscription(Imu, "/imu", self.imu_callback, 10)
+        self.control_pub = self.create_publisher(XycarMotor, "/xycar_motor", 10)
+        self.cone_mode_pub = self.create_publisher(Bool, "/is_cone_mode", 10)
 
-        self.ctrl_timer = rospy.Timer(rospy.Duration(0.05), self.control_loop)  # 20Hz
+        # Control loop (20Hz)
+        self.create_timer(0.05, self.control_loop)
 
     def imu_callback(self, msg):
         q = msg.orientation
-        _, _, self.yaw = tf.transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
+        _, _, self.yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
 
     def path_callback(self, msg):
         self.path = msg.poses
         self.prev_target_index = 0
 
-        # 새 경로가 수신되면 cone_mode ON
+        # 새 경로 수신 → cone_mode 활성화
         if not self.is_cone_mode:
             self.is_cone_mode = True
             self.cone_mode_pub.publish(Bool(data=True))
-            rospy.loginfo("🟢 라바콘 모드 ON")
+            self.get_logger().info("🟢 라바콘 모드 ON")
 
-        rospy.loginfo(f"\U0001F4C5 새 경로 수신: {len(self.path)} 포인트")
-        self.last_path_time = rospy.Time.now()
+        self.get_logger().info(f"📅 새 경로 수신: {len(self.path)} 포인트")
+        self.last_path_time = self.get_clock().now()
 
     def send_control(self, speed, steer):
         msg = XycarMotor()
@@ -58,46 +65,34 @@ class PathFollower:
         msg.speed = speed
         self.control_pub.publish(msg)
 
-    def turn_complete_log(self, event):
+    def turn_complete_log(self):
         self.is_cone_mode = False
         self.turning_override = False
-        self.cone_mode_pub.publish(Bool(data=False)) 
-        rospy.loginfo("↪️ 5초 우회전 완료 → 다음 주행 모드로 자동 전환")
+        self.cone_mode_pub.publish(Bool(data=False))
+        self.get_logger().info("↪️ 5초 우회전 완료 → 다음 주행 모드로 자동 전환")
 
-    def control_loop(self, event):
+    def control_loop(self):
+        if not self.is_cone_mode or self.turning_override:
+            return
 
-        if not self.is_cone_mode:
-            return
-        
-        if self.turning_override:
-            return
-        
-        # ⏱ 경로 수신 시간 검사
-        now = rospy.Time.now()
-        # 경로가 3초 이상 수신되지 않으면 cone_mode OFF
-        if self.is_cone_mode and (now - self.last_path_time).to_sec() > 2:
+        now = self.get_clock().now()
+        # 경로가 2초 이상 수신되지 않았으면 우회전 수행
+        if (now - self.last_path_time) > Duration(seconds=2.0):
             self.turning_override = True
-
-            # 5초 동안 우회전 명령
             self.send_control(5.0, -50.0)
-            rospy.loginfo("🔴 라바콘 모드 OFF → 3초간 우회전 시작")
+            self.get_logger().info("🔴 라바콘 모드 OFF → 3초간 우회전 시작")
 
-            # 5초 후 주도권 넘겨줌
-            rospy.Timer(rospy.Duration(5.0), self.turn_complete_log, oneshot=True)
-
+            # 5초 후 다시 모드 해제
+            self.create_timer(5.0, lambda: self.turn_complete_log(), callback_group=None)
             return
 
-        if not self.path:
-            return
-        
-        if self.prev_target_index >= len(self.path) - 2:
-            rospy.loginfo("\u2705 경로 끝에 도달. Pure Pursuit 제어 중단.")
+        if not self.path or self.prev_target_index >= len(self.path) - 2:
+            self.get_logger().info("✅ 경로 끝에 도달. Pure Pursuit 제어 중단.")
             return
 
-        lookahead = 1.7
+        lookahead = 1.5
         target = None
 
-        # 적합한 목표점 찾기
         for i in range(self.prev_target_index, len(self.path)):
             dx = self.path[i].pose.position.x
             dy = self.path[i].pose.position.y
@@ -108,39 +103,43 @@ class PathFollower:
                 break
 
         if target is None:
-            # 경로 끝에 가까워졌을 때 마지막 포인트 사용
-            if self.path:
-                target = self.path[-1]
-            else:
+            target = self.path[-1] if self.path else None
+            if target is None:
                 return
 
-        # 차량 기준 좌표계에서 목표점 위치
         dx = target.pose.position.x
         dy = target.pose.position.y
-        
-        # Pure Pursuit 각도 계산 (baseLink 기준)
+
         alpha = math.atan2(dy, dx)
-        
-        # 조향각 계산 (Pure Pursuit 공식)
-        L = 0.3  # 차량 축거 (실제 값으로 조정 필요)
+        L = 0.3
         steer_angle = math.atan2(2.0 * L * math.sin(alpha), lookahead)
-        
-        # PID로 조향 제어
+
         error = steer_angle
         self.integral += error
         derivative = error - self.prev_error
         self.prev_error = error
 
         steer = self.kp * error + self.ki * self.integral + self.kd * derivative
-        steer = max(min(steer, 100), -100)
+        steer = float(max(min(steer, 100), -100)) 
 
-        speed = 25.0
+        speed = 15.0
         self.send_control(speed, steer)
-        rospy.loginfo(f"[PP] target_idx={self.prev_target_index}, yaw={math.degrees(self.yaw):.1f}, alpha={math.degrees(alpha):.1f}, steer={steer:.2f}")
+        self.get_logger().info(
+            f"[PP] target_idx={self.prev_target_index}, yaw={math.degrees(self.yaw):.1f}, alpha={math.degrees(alpha):.1f}, steer={steer:.2f}"
+        )
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = PathFollower()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        node.get_logger().info("🔻 Keyboard Interrupt")
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
 
 if __name__ == "__main__":
-    try:
-        PathFollower()
-        rospy.spin()
-    except rospy.ROSInterruptException:
-        pass
+    main()

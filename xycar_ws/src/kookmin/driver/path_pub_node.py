@@ -54,39 +54,29 @@ class ConeBoundaryBuilder(Node):
     def expand_boundary(self, candidates, start):
         path = [start]
         used = [start]
-        prev = None
         curr = start
 
         while True:
-            best_score = float('inf')
+            best_dist = float('inf')
             best_point = None
+
             for pt in candidates:
                 if any(self.is_close(pt, u) for u in used):
                     continue
                 if pt[0] < curr[0]:
                     continue
 
-                vec_to_pt = (pt[0] - curr[0], pt[1] - curr[1])
-                dist = math.hypot(*vec_to_pt)
-                if dist > 2.5:
-                    continue
-                if prev is not None:
-                    prev_dir = (curr[0] - prev[0], curr[1] - prev[1])
-                    angle = self.compute_angle(prev_dir, vec_to_pt)
-                else:
-                    angle = 0.0
-
-                score = dist + 3.0 * angle
-                if score < best_score:
-                    best_score = score
+                dist = math.hypot(pt[0] - curr[0], pt[1] - curr[1])
+                if dist < best_dist and dist < 2.5:  # 너무 먼 점은 무시
+                    best_dist = dist
                     best_point = pt
 
             if best_point is None:
                 break
             path.append(best_point)
             used.append(best_point)
-            prev = curr
             curr = best_point
+
         return path
 
     def find_best_initial_pair(self, points, dist_threshold=1.0):

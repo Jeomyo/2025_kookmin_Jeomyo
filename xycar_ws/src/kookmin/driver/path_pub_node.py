@@ -33,7 +33,7 @@ class ConeBoundaryBuilder(Node):
 
 
         self.min_range = 0.2
-        self.max_range = 40.0
+        self.max_range = 1.7
         self.frame_id = "base_link"
 
         self.lidar_offset_x = 0.0
@@ -67,7 +67,7 @@ class ConeBoundaryBuilder(Node):
                     continue
 
                 dist = math.hypot(pt[0] - curr[0], pt[1] - curr[1])
-                if dist < best_dist and dist < 2.5:  # 너무 먼 점은 무시
+                if dist < best_dist and dist < 0.8:  # 너무 먼 점은 무시
                     best_dist = dist
                     best_point = pt
 
@@ -91,7 +91,7 @@ class ConeBoundaryBuilder(Node):
                     continue
                 y_diff = abs(p1[1] - p2[1])
                 x_diff = abs(p1[0] - p2[0])
-                if 2 <= y_diff <= 4.5 and x_diff < 2.0:
+                if 0.7 <= y_diff <= 1.1 and x_diff < 0.15:
                     score = y_diff - 0.5 * x_diff
                     if score > best_score:
                         best_score = score
@@ -196,13 +196,13 @@ class ConeBoundaryBuilder(Node):
         if len(points) < 6:
             return
 
-        best_pair = self.find_best_initial_pair(points, dist_threshold=1.0)
+        best_pair = self.find_best_initial_pair(points, dist_threshold=0.15)
         if not best_pair:
             self.get_logger().info("🔍 No valid cone pair found within 1.0m. Retrying with 3.0m range...")
-            best_pair = self.find_best_initial_pair(points, dist_threshold=3.0)
+            best_pair = self.find_best_initial_pair(points, dist_threshold=0.4)
             if not best_pair:
                 self.get_logger().info("❌ No valid cone pair found even with 3.0m range.")
-                best_pair = self.find_best_initial_pair(points, dist_threshold=5.0)
+                best_pair = self.find_best_initial_pair(points, dist_threshold=0.6)
                 if not best_pair:
                     self.get_logger().info("❌ No valid cone pair found even with 5.0m range.")
                     return
